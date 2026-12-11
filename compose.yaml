@@ -1,0 +1,121 @@
+name: mailserver
+
+services:
+  # ---------------------------------------------------------------------------
+  # Serveur mail : Postfix (SMTP) + Dovecot (IMAP) + Rspamd (antispam/DKIM)
+  # Les ports mail sont exposés directement (pas via Traefik) pour conserver
+  # l'IP réelle des clients (Fail2ban, antispam) et le STARTTLS SMTP.
+  # Le certificat TLS est lu depuis l'acme.json de Traefik.
+  # ---------------------------------------------------------------------------
+  mailserver:
+    image: ghcr.io/docker-mailserver/docker-mailserver:${DMS_VERSION:-17}
+    container_name: mailserver
+    hostname: ${MAIL_HOSTNAME}
+    restart: unless-stopped
+    stop_grace_period: 1m
+    ports:
+      - "25:25"     # SMTP  - réception depuis les autres serveurs (STARTTLS)
+      - "465:465"   # SMTPS - envoi par les clients (TLS implicite)
+      - "587:587"   # SMTP  - envoi par les clients (STARTTLS)
+      - "993:993"   # IMAPS - lecture des mails (TLS implicite)
+      - "4190:4190" # ManageSieve - filtres / répondeur auto (optionnel)
+    environment:
+      TZ: ${TZ:-Europe/Paris}
+      POSTMASTER_ADDRESS: ${POSTMASTER_ADDRESS}
+      LOG_LEVEL: info
+
+      # TLS : certificat Let's Encrypt obtenu par Traefik
+      SSL_TYPE: letsencrypt
+      SSL_DOMAIN: ${MAIL_HOSTNAME}
+
+      # Antispam / signatures : Rspamd gère DKIM, DMARC, SPF et le spam
+      ENABLE_RSPAMD: 1
+      RSPAMD_GREYLISTING: 1
+      ENABLE_OPENDKIM: 0
+      ENABLE_OPENDMARC: 0
+      ENABLE_POLICYD_SPF: 0
+      ENABLE_AMAVIS: 0
+      ENABLE_SPAMASSASSIN: 0
+      MOVE_SPAM_TO_JUNK: 1
+
+      # Antivirus : ~1 Go de RAM en plus. Passer à 1 si le VPS le permet.
+      ENABLE_CLAMAV: ${ENABLE_CLAMAV:-0}
+
+      # Sécurité
+      ENABLE_FAIL2BAN: 1
+      SPOOF_PROTECTION: 1           # un utilisateur ne peut envoyer qu'avec ses propres adresses
+      PERMIT_DOCKER: none
+      ENABLE_POP3: 0
+      ENABLE_IMAP: 1
+      ENABLE_MANAGESIEVE: 1
+
+      # Taille max d'un mail (25 Mo)
+      POSTFIX_MESSAGE_SIZE_LIMIT: 26214400
+      ENABLE_QUOTAS: 1
+    volumes:
+      - ./docker-data/dms/mail-data/:/var/mail/
+      - ./docker-data/dms/mail-state/:/var/mail-state/
+      - ./docker-data/dms/mail-logs/:/var/log/mail/
+      - ./docker-data/dms/config/:/tmp/docker-mailserver/
+      - /etc/localtime:/etc/localtime:ro
+      - ${TRAEFIK_ACME_JSON}:/etc/letsencrypt/acme.json:ro
+    cap_add:
+      - NET_ADMIN # requis par Fail2ban
+    healthcheck:
+      test: dms-healthcheck
+      start_period: 30s
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      mail:
+        # Le webmail joint le serveur via son nom public, résolu en interne :
+        # le certificat TLS est donc valide sans sortir par l'IP publique.
+        aliases:
+          - ${MAIL_HOSTNAME}
+
+  # ---------------------------------------------------------------------------
+  # Webmail Roundcube, exposé en HTTPS par Traefik
+  # ---------------------------------------------------------------------------
+  roundcube:
+    image: roundcube/roundcubemail:${ROUNDCUBE_VERSION:-latest-apache}
+    container_name: roundcube
+    restart: unless-stopped
+    depends_on:
+      - mailserver
+    environment:
+      ROUNDCUBEMAIL_DEFAULT_HOST: ssl://${MAIL_HOSTNAME}
+      ROUNDCUBEMAIL_DEFAULT_PORT: 993
+      ROUNDCUBEMAIL_SMTP_SERVER: tls://${MAIL_HOSTNAME}
+      ROUNDCUBEMAIL_SMTP_PORT: 587
+      ROUNDCUBEMAIL_DB_TYPE: sqlite
+      ROUNDCUBEMAIL_SKIN: elastic
+      ROUNDCUBEMAIL_PLUGINS: archive,zipdownload,managesieve,markasjunk,newmail_notifier
+      ROUNDCUBEMAIL_UPLOAD_MAX_FILESIZE: 25M
+      ROUNDCUBEMAIL_ASPELL_DICTS: fr,en
+    volumes:
+      - ./docker-data/roundcube/db:/var/roundcube/db
+      - ./docker-data/roundcube/www:/var/www/html
+      - ./config/roundcube/custom.inc.php:/var/roundcube/config/custom.inc.php:ro
+    networks:
+      - mail
+      - traefik
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: ${TRAEFIK_NETWORK}
+      traefik.http.routers.webmail.rule: Host(`${WEBMAIL_HOSTNAME:-${MAIL_HOSTNAME}}`)
+      traefik.http.routers.webmail.entrypoints: ${TRAEFIK_ENTRYPOINT:-websecure}
+      traefik.http.routers.webmail.tls: "true"
+      traefik.http.routers.webmail.tls.certresolver: ${TRAEFIK_CERTRESOLVER:-letsencrypt}
+      # Force Traefik à obtenir un certificat pour le nom du serveur mail,
+      # même si le webmail est servi sur un autre nom.
+      traefik.http.routers.webmail.tls.domains[0].main: ${MAIL_HOSTNAME}
+      traefik.http.routers.webmail.tls.domains[0].sans: ${WEBMAIL_HOSTNAME:-${MAIL_HOSTNAME}}
+      traefik.http.services.webmail.loadbalancer.server.port: "80"
+
+networks:
+  mail:
+    name: mail-internal
+  traefik:
+    external: true
+    name: ${TRAEFIK_NETWORK}
